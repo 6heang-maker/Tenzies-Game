@@ -150,7 +150,7 @@ main {
   padding: 28px 24px 0;
 }
 .hero {
-  min-height: 266px;
+  min-height: 70px;
   position: relative;
   display: flex;
   align-items: center;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import Classic from './Classic'
 import MonsterDex from './MonsterDex'
 import { LegendaryEncounter, MonsterImage, Rarity, Type } from './MonsterUI'
@@ -25,23 +25,9 @@ import {
 } from './game'
 import { defaultRegion, fetchWeather, regions, weatherInterval } from './weather'
 import { catalogIsFresh, fetchCatalog, monsterCount, readCatalogCache } from './srd'
+import { backupCorrupt, loadGame, newGame, saveGame, storageKey } from './storage'
 
-const storageKey = 'dice-wild-srd-v2'
 const legacyKey = 'dice-wild-v1'
-const newGame = () => ({
-  starter: null,
-  team: [],
-  active: null,
-  coins: 40,
-  bag: { heal: 2, pp: 1, power: 1, capsule: 3 },
-  badges: [],
-  boost: 0,
-  battle: null,
-  region: defaultRegion,
-  seen: [],
-  registered: [],
-  bossClears: [],
-})
 const tabs = [
   ['field', '♧', '탐험'],
   ['team', '♙', '팀 관리'],
@@ -56,16 +42,6 @@ const legendOutcomes = {
   defeat: '전설급 전투 패배',
   fled: '전설급 몬스터 도주',
   retreated: '전설급 조우에서 후퇴',
-}
-
-function loadGame() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey))
-    if (!Array.isArray(saved?.team)) return newGame()
-    return { ...newGame(), ...saved }
-  } catch {
-    return newGame()
-  }
 }
 
 function hasLegacyGame() {
@@ -113,17 +89,22 @@ function Monster({ monster, species, side }) {
 }
 
 function App() {
-  const [game, setGame] = useState(loadGame)
+  const [loadState, setLoadState] = useState(() => loadGame())
+  const [game, setGame] = useState(() => loadState.game)
+  const savedRaw = useRef(loadState.raw)
+  const [backupResult, setBackupResult] = useState(null)
+  const [saveAttempt, setSaveAttempt] = useState(0)
   const [catalog, setCatalog] = useState(() => {
     const cache = readCatalogCache()
-    return { dex: cache?.dex ?? null, status: cache ? 'cache' : 'loading' }
+    return { dex: Object.keys(cache?.dex ?? {}).length ? cache.dex : null,
+      status: cache ? 'cache' : 'loading', cacheWarning: cache?.warning }
   })
   const [legacyGame] = useState(hasLegacyGame)
   const [retry, setRetry] = useState(0)
   const [tab, setTab] = useState('field')
   const [choice, setChoice] = useState(starters[0])
   const [notice, setNotice] = useState('')
-  const [saveError, setSaveError] = useState(false)
+  const [saveError, setSaveError] = useState('')
   const [weather, setWeather] = useState(null)
   const [weatherAttempt, setWeatherAttempt] = useState(0)
   const region = regions[game.region] ?? regions[defaultRegion]
@@ -133,6 +114,10 @@ function App() {
 
   useEffect(() => {
     const cache = readCatalogCache()
+    if (cache?.corruptRaw != null) {
+      const backup = backupCorrupt('dice-wild-srd-catalog-v1', cache.corruptRaw)
+      setCatalog((previous) => ({ ...previous, cacheWarning: backup.error || `손상된 도감 원문 백업: ${backup.key}` }))
+    }
     if (!retry && catalogIsFresh(cache)) return
     const controller = new AbortController()
     let current = true
@@ -145,11 +130,13 @@ function App() {
             dex: { ...previous.dex, ...result.dex },
             status: result.live ? 'live' : 'partial',
             received: result.received,
+            failures: result.failures,
+            cacheWarning: result.cacheWarning || previous.cacheWarning,
           }))
       })
       .catch((error) => {
-        const message = error.message?.startsWith('D&D API') ? error.message : 'D&D API 연결에 실패했습니다.'
-        if (current) setCatalog((previous) => ({ ...previous, status: 'failed', message }))
+        const message = error.message || 'D&D API 연결에 실패했습니다.'
+        if (current) setCatalog((previous) => ({ ...previous, status: 'failed', message, failures: error.failures }))
       })
       .finally(() => clearTimeout(timeout))
     return () => {
@@ -169,8 +156,8 @@ function App() {
       .then((data) => {
         if (current) setWeather({ region: region.id, data })
       })
-      .catch(() => {
-        if (current) setWeather({ region: region.id, failed: true })
+      .catch((error) => {
+        if (current) setWeather({ region: region.id, failed: true, message: error.message })
       })
       .finally(() => {
         clearTimeout(timeout)
@@ -186,13 +173,28 @@ function App() {
   }, [region, weatherAttempt])
 
   useEffect(() => {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(game))
-      setSaveError(false)
-    } catch {
-      setSaveError(true)
+    if (loadState.blocked && loadState.corrupt) {
+      setBackupResult(backupCorrupt(storageKey, loadState.raw))
+    } else {
+      setBackupResult(null)
     }
-  }, [game])
+  }, [loadState.blocked, loadState.corrupt, loadState.raw])
+
+  useEffect(() => {
+    if (loadState.blocked) return
+    const result = saveGame(game, savedRaw.current)
+    setSaveError(result.error || '')
+    if (!result.error) savedRaw.current = result.raw
+    if (result.conflict) setLoadState({ ...loadGame(), blocked: true, reason: result.error })
+  }, [game, loadState.blocked, saveAttempt])
+
+  function reloadSave() {
+    const loaded = loadGame()
+    savedRaw.current = loaded.raw
+    setLoadState(loaded)
+    setGame(loaded.game)
+    setSaveError('')
+  }
 
   const active = game.team.find((monster) => monster.uid === game.active)
   const battle = game.battle
@@ -449,7 +451,18 @@ function App() {
   }
 
   function reset() {
-    if (!window.confirm('D&D판 모험을 초기화하고 새 게임을 시작할까요?')) return
+    if (!window.confirm(loadState.blocked
+      ? '원문을 별도 백업한 뒤 D&D판 새 모험을 시작할까요? 이전 버전 저장은 유지됩니다.'
+      : 'D&D판 모험을 초기화하고 새 게임을 시작할까요?')) return
+    const current = loadGame()
+    if (current.blocked) {
+      const backup = backupCorrupt(storageKey, current.raw)
+      setBackupResult(backup)
+      if (backup.error) { setSaveError(backup.error); return }
+    }
+    savedRaw.current = current.raw
+    setLoadState({ blocked: false, raw: current.raw })
+    setSaveError('')
     setGame(newGame())
     setTab('field')
     setChoice(starters[0])
@@ -457,7 +470,20 @@ function App() {
   }
 
   let content
-  if (tab === 'classic') content = <Classic />
+  if (loadState.blocked) content = (
+    <section className="panel content-panel catalog-empty" role="alert">
+      <h2>저장 데이터 보호 중</h2>
+      <p>기존 저장을 덮어쓰지 않도록 자동 저장과 모험 진행을 중지했습니다.</p>
+      <p>{loadState.reason}</p>
+      {backupResult?.key && <p>원문 백업 완료: {backupResult.key}</p>}
+      {backupResult?.error && <p>{backupResult.error} 기존 원문은 유지됩니다.</p>}
+      <div className="action-row">
+        <button onClick={reloadSave}>저장 다시 읽기</button>
+        <button onClick={reset}>원문 보존 후 새 모험</button>
+      </div>
+    </section>
+  )
+  else if (tab === 'classic') content = <Classic />
   else if (dex && tab === 'dex')
     content = (
       <MonsterDex
@@ -899,6 +925,10 @@ function App() {
           </div>
           <span className="hero-coordinates">♧ &nbsp; {region.name} 캠프</span>
         </section>
+        {saveError && <div className="notice" role="alert">
+          <p>{saveError} 새로고침하면 저장되지 않은 진행을 잃을 수 있습니다.</p>
+          {!loadState.blocked && <button className="weather-retry" onClick={() => setSaveAttempt((n) => n + 1)}>저장 다시 시도</button>}
+        </div>}
         <div className="layout">
           {content}
           <aside className="sidebar">
@@ -922,6 +952,14 @@ function App() {
                         ? `API 상세 ${catalog.received}종 수신 · 이용 가능 ${catalogSize}종`
                         : '저장된 도감 사용 중'}
               </p>
+              {(catalog.message || catalog.failures?.length > 0 || catalog.cacheWarning) && (
+                <details className="source-credit">
+                  <summary>연결 및 캐시 상세</summary>
+                  {catalog.message && <p>{catalog.message}</p>}
+                  {catalog.failures?.map((failure, index) => <p key={index}>{failure.message}</p>)}
+                  {catalog.cacheWarning && <p>{catalog.cacheWarning}</p>}
+                </details>
+              )}
               {dex && catalog.status !== 'loading' && (
                 <button className="weather-retry" onClick={retryCatalog}>
                   API 다시 확인
@@ -1012,7 +1050,7 @@ function App() {
         <footer>
           <span>⚄ &nbsp; DICE WILD</span>
           <span>
-            <i /> {saveError ? '진행 상황을 저장할 수 없습니다' : '진행 상황 자동 저장'}
+            <i /> {loadState.blocked ? '저장 데이터 보호 · 자동 저장 중지' : saveError ? '진행 상황을 저장할 수 없습니다' : '진행 상황 자동 저장'}
           </span>
         </footer>
       </main>

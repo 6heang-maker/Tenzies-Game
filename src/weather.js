@@ -1,3 +1,5 @@
+import { apiError, requestJson } from './api.js'
+
 export const defaultRegion = 'forest'
 export const regions = {
   forest: { id: 'forest', name: '초록숲', city: '서울', latitude: 37.5665, longitude: 126.978, badges: 0 },
@@ -31,17 +33,15 @@ export async function fetchWeather(region, signal) {
     timezone: 'Asia/Seoul',
     temperature_unit: 'celsius',
   })
-  const response = await fetch(url, { signal })
-  if (!response.ok) throw new Error('날씨 서버 응답 오류')
-
-  const { current } = await response.json()
+  const data = await requestJson(url, { signal, service: 'Open-Meteo', target: region.id })
+  const current = data?.current
   if (
     !Number.isInteger(current?.weather_code) ||
     !Number.isFinite(current?.temperature_2m) ||
     typeof current?.time !== 'string' ||
     !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(current.time)
   ) {
-    throw new Error('날씨 데이터 형식 오류')
+    throw apiError('Open-Meteo', region.id, url, 200, '현재 기온, 날씨 코드 또는 시각 형식 오류')
   }
   const condition = weatherGroups.find(({ codes }) => codes.includes(current.weather_code))
   const weather = {

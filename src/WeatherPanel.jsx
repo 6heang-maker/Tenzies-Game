@@ -42,6 +42,7 @@ export default function WeatherPanel({ region, weather, badges, onRegion, onRetr
         ) : (
           <>
             <p>{weather?.failed ? '날씨를 불러오지 못했습니다.' : '날씨를 불러오는 중…'}</p>
+            {weather?.message && <p>{weather.message}</p>}
             <p className="weather-effect">기본 등장 확률 적용 중</p>
           </>
         )}

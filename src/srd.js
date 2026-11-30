@@ -1,4 +1,7 @@
 import { roster } from './srdRoster.js'
+import { apiError, requestJson } from './api.js'
+import { isObject, validCatalogMonster } from './validation.js'
+import { backupCorrupt } from './storage.js'
 
 export const monstersUrl = 'https://www.dnd5eapi.co/api/2014/monsters'
 export const monsterCount = Object.keys(roster).length
@@ -155,75 +158,91 @@ export function normalizeMonster(id, raw) {
 }
 
 export function readCatalogCache() {
+  let raw = null
   try {
-    const saved = JSON.parse(localStorage.getItem(cacheKey))
-    if (!saved || !Number.isFinite(saved.savedAt)) return null
+    raw = localStorage.getItem(cacheKey)
+    if (raw === null) return null
+    const saved = JSON.parse(raw)
+    if (!isObject(saved) || !Number.isFinite(saved.savedAt) || saved.savedAt < 0 || !isObject(saved.dex))
+      throw new Error('도감 캐시의 저장 시각 또는 구조가 올바르지 않습니다.')
     const dex = Object.fromEntries(
-      Object.entries(saved.dex ?? {}).filter(
-        ([id, monster]) =>
-          Object.hasOwn(roster, id) &&
-          id === monster?.id &&
-          typeof monster.name === 'string' &&
-          typeof monster.originalName === 'string' &&
-          Number.isFinite(monster.hp) &&
-          Object.hasOwn(balance, monster.rarity) &&
-          Array.isArray(monster.types) &&
-          Array.isArray(monster.habitats) &&
-          Array.isArray(monster.moves) &&
-          monster.moves.length > 0,
-      ),
+      Object.entries(saved.dex).filter(([id, monster]) => validCatalogMonster(id, monster)),
     )
-    return Object.keys(dex).length ? { dex, savedAt: saved.savedAt } : null
-  } catch {
-    return null
+    const damaged = Object.keys(dex).length !== Object.keys(saved.dex).length
+    return { dex, savedAt: damaged ? 0 : saved.savedAt,
+      warning: damaged ? '손상된 도감 항목을 제외했습니다. 원문을 보존하고 API에서 다시 확인합니다.' : '',
+      corruptRaw: damaged ? raw : null }
+  } catch (error) {
+    return { dex: {}, savedAt: 0, warning: `도감 캐시 읽기 실패: ${error.message}`, corruptRaw: raw }
   }
 }
 
 export function catalogIsFresh(cache) {
-  return !!cache && Object.keys(cache.dex).length === monsterCount && Date.now() - cache.savedAt < cacheLifetime
+  const age = cache ? Date.now() - cache.savedAt : -1
+  return !!cache && !cache.warning && Object.keys(cache.dex).length === monsterCount && age >= 0 && age < cacheLifetime
 }
 
-async function getJson(url, signal) {
-  const response = await fetch(url, { signal })
-  if (!response.ok) throw new Error(`D&D API HTTP ${response.status}`)
-  return response.json()
+function getJson(url, signal, target) {
+  return requestJson(url, { signal, service: 'D&D API', target })
 }
 
 export async function fetchCatalog(cache, signal) {
-  const list = await getJson(monstersUrl, signal)
-  if (!Array.isArray(list.results)) throw new Error('D&D API 목록 형식을 확인할 수 없습니다.')
+  const list = await getJson(monstersUrl, signal, '몬스터 목록')
+  if (!Array.isArray(list?.results)) throw apiError('D&D API', '몬스터 목록', monstersUrl, 200, '목록 형식 오류')
   const ids = new Set(list.results.map((entry) => entry?.index))
   const dex = { ...cache?.dex }
   const refreshAll = Object.keys(dex).length === monsterCount
   const targets = Object.keys(roster).filter((id) => ids.has(id) && (refreshAll || !dex[id]))
+  const failures = Object.keys(roster).filter((id) => !ids.has(id)).map((id) => ({
+    id, status: 200, message: `D&D API · ${id} · HTTP 200 · 목록에 해당 ID가 없습니다.`, url: monstersUrl,
+  }))
   let received = 0
   for (let offset = 0; offset < targets.length && !signal.aborted; offset += batchSize) {
     const details = await Promise.allSettled(
       targets.slice(offset, offset + batchSize).map(async (id) => {
-        const raw = await getJson(`${monstersUrl}/${id}`, signal)
-        const monster = normalizeMonster(id, raw)
+        const url = `${monstersUrl}/${id}`
+        const raw = await getJson(url, signal, id)
+        let monster
+        try { monster = normalizeMonster(id, raw) } catch { /* 아래에서 ID와 상태를 포함해 보고합니다. */ }
         if (monster) return monster
-        throw new Error(`몬스터 데이터 형식 오류 · ${id}`)
+        throw apiError('D&D API', id, url, 200, '몬스터 데이터 형식 오류')
       }),
     )
     for (const result of details) {
-      if (result.status !== 'fulfilled') continue
+      if (result.status !== 'fulfilled') {
+        const error = result.reason
+        failures.push({ id: error.target, status: error.status, message: error.message, url: error.url })
+        continue
+      }
       const monster = result.value
       dex[monster.id] = monster
       received++
     }
   }
   const count = Object.keys(dex).length
-  if (!received && !count) throw new Error('D&D API 상세 데이터를 불러오지 못했습니다.')
+  if (signal.aborted) failures.push({ id: '남은 요청', status: null, message: 'D&D API · 남은 요청 · HTTP 응답 없음 · 요청 시간 초과 또는 취소' })
+  if (!received && !count) {
+    const error = new Error(failures[0]?.message ?? 'D&D API 상세 데이터를 불러오지 못했습니다.')
+    error.failures = failures
+    throw error
+  }
   const live = received === monsterCount
-  const complete = count === monsterCount && targets.length === received && (refreshAll ? live : true)
+  const complete = !failures.length && count === monsterCount && targets.length === received && (refreshAll ? live : true)
   const savedAt = complete ? Date.now() : (cache?.savedAt ?? 0)
+  let cacheWarning = ''
   if (received) {
     try {
+      const existing = readCatalogCache()
+      if (existing?.warning && existing.corruptRaw === null) throw new Error(existing.warning)
+      if (existing?.corruptRaw !== null && existing?.corruptRaw !== undefined) {
+        const backup = backupCorrupt(cacheKey, existing.corruptRaw)
+        if (backup.error) throw new Error(backup.error)
+        cacheWarning = `손상된 도감 원문 백업: ${backup.key}`
+      }
       localStorage.setItem(cacheKey, JSON.stringify({ savedAt, dex }))
-    } catch {
-      // The catalog can still be used for this session if storage is full or disabled.
+    } catch (error) {
+      cacheWarning = `도감 저장 실패 · 이번 실행에서는 수신 데이터를 사용합니다. ${error.message}`
     }
   }
-  return { dex, savedAt, received, live }
+  return { dex, savedAt, received, live, failures, cacheWarning }
 }

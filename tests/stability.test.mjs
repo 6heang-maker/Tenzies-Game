@@ -27,7 +27,7 @@ function rawMonster(id = 'goblin') {
 const species = normalizeMonster('goblin', rawMonster())
 function gameWithTeam() {
   const monster = makeMonster(species, 3, 'ally')
-  return { ...newGame(), starter: 'goblin', team: [monster], active: monster.uid, seen: ['goblin'] }
+  return { ...newGame(), starter: 'goblin', team: [monster], party: [monster.uid], active: monster.uid, seen: ['goblin'] }
 }
 const cacheKey = 'dice-wild-srd-catalog-v1'
 const response = (body, status = 200) => new Response(JSON.stringify(body), { status })

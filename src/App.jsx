@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import Classic from './Classic'
+import BattleDie from './BattleDie'
 import MonsterDex from './MonsterDex'
+import MonsterManagement from './MonsterManagement'
+import { BattleHistory, RegionEncounters } from './AdventureInfo'
 import { LegendaryEncounter, MonsterImage, Rarity, Type } from './MonsterUI'
 import WeatherPanel from './WeatherPanel'
 import {
-  attack,
   bosses,
   captureThreshold,
   catchChance,
@@ -16,16 +18,15 @@ import {
   makeMonster,
   marks,
   maxHp,
-  neededXp,
   pickWild,
   remainingPp,
-  reward,
-  roll,
   starters,
 } from './game'
 import { defaultRegion, fetchWeather, regions, weatherInterval } from './weather'
 import { catalogIsFresh, fetchCatalog, monsterCount, readCatalogCache } from './srd'
 import { backupCorrupt, loadGame, newGame, saveGame, storageKey } from './storage'
+import { availableMoves, basicMove, canApplyItem, captureMonster, playerAttack, retreatBattle, switchMonster, useItem as applyBattleItem } from './battle'
+import { monsterName, partyMembers } from './party'
 
 const legacyKey = 'dice-wild-v1'
 const tabs = [
@@ -73,7 +74,7 @@ function Monster({ monster, species, side }) {
   return (
     <div className={'combatant ' + side}>
       <div className="combat-name">
-        <strong>{species.name}</strong>
+        <strong>{monster.nickname || species.name}</strong>
         <span>Lv. {monster.level}</span>
       </div>
       <div className="type-list">
@@ -104,6 +105,7 @@ function App() {
   const [tab, setTab] = useState('field')
   const [choice, setChoice] = useState(starters[0])
   const [notice, setNotice] = useState('')
+  const [rollSequence, setRollSequence] = useState(0)
   const [saveError, setSaveError] = useState('')
   const [weather, setWeather] = useState(null)
   const [weatherAttempt, setWeatherAttempt] = useState(0)
@@ -208,23 +210,18 @@ function App() {
   const isWild = battle?.gymIndex === null && !battle.bossId
   const isLegendary = foeSpecies?.rarity === 'legendary'
   const isArrival = inBattle && battle.phase === 'arrival'
+  const needsSwitch = inBattle && battle.phase === 'switch'
   const canCapture = Boolean(
     inBattle &&
     isWild &&
     !isArrival &&
+    !needsSwitch &&
+    active?.hp > 0 &&
     foeSpecies &&
     foeSpecies.rarity !== 'boss' &&
     battle.foe.hp > 0 &&
     battle.foe.hp <= maxHp(foeSpecies, battle.foe.level) * captureThreshold,
   )
-
-  function updateActive(next, changes = {}) {
-    setGame({
-      ...game,
-      ...changes,
-      team: (changes.team ?? game.team).map((monster) => (monster.uid === next.uid ? next : monster)),
-    })
-  }
 
   function start() {
     const starter = chosenStarter
@@ -234,6 +231,7 @@ function App() {
       ...game,
       starter,
       team: [monster],
+      party: [monster.uid],
       active: monster.uid,
       seen: record(game.seen, starter),
     })
@@ -249,6 +247,7 @@ function App() {
         gymIndex,
         bossId,
         stage: 0,
+        turn: 0,
         foe: makeMonster(target, level),
         phase: target.rarity === 'legendary' ? 'arrival' : null,
         log: [`${target.name} 등장!`],
@@ -289,146 +288,26 @@ function App() {
   }
 
   function retreat() {
-    if (isLegendary) {
-      setGame({
-        ...game,
-        battle: { ...battle, phase: null, ended: true, result: 'retreated', log: ['후퇴했습니다.'] },
-      })
-      return
-    }
-    setGame({ ...game, battle: null })
-    setNotice(isWild ? '야생 전투에서 물러났습니다.' : `${battle.bossId ? '보스' : '체육관'} 도전을 종료했습니다.`)
-  }
-
-  function counter(foe, player, log) {
-    const target = dex[foe.species]
-    const available = target.moves.filter((move) => canUseMove(foe, move))
-    if (!available.length) return { foe, player, log: [...log, `${target.name}에게 남은 PP가 없습니다.`] }
-    const move = available[roll(0, available.length - 1)]
-    const result = attack(move, species.types)
-    return {
-      foe: { ...foe, pp: { ...foe.pp, [move.id]: remainingPp(foe, move) - 1 } },
-      player: { ...player, hp: Math.max(0, player.hp - result.damage) },
-      log: [...log, describe(target.name, move, result)],
-    }
-  }
-
-  function describe(name, move, result) {
-    return `${name} · ${move.name} · ⚄ ${result.value}${result.boost ? ' +' + result.boost : ''} × ${result.multiplier} → 피해 ${result.damage}`
-  }
-
-  function win(player, foe, log, { changes = {}, lastRoll = null, result = 'victory' } = {}) {
-    const gym = battle.gymIndex === null ? null : gyms[battle.gymIndex]
-    const amount = 7 + foe.level * 4 + (battle.bossId || isLegendary ? 12 : 0)
-    const grown = reward(player, amount, species)
-    log = [...log, `경험치 +${amount}${grown.level > player.level ? ' · 레벨 ' + grown.level + ' 달성!' : ''}`]
-    for (const move of species.moves.filter(
-      (move) => move.unlockLevel > player.level && move.unlockLevel <= grown.level,
-    )) {
-      log.push(`기술 해금 · ${move.name}`)
-    }
-    if (gym && battle.stage + 1 < gym.foes.length) {
-      const next = dex[gym.foes[battle.stage + 1]]
-      updateActive(grown, {
-        ...changes,
-        seen: record(game.seen, next.id),
-        battle: {
-          ...battle,
-          foe: makeMonster(next, gym.level + 1),
-          stage: battle.stage + 1,
-          log: [...log, `${next.name} 등장!`],
-          lastRoll,
-        },
-      })
-      return
-    }
-    const coins = gym ? 65 : 12 + foe.level * 3 + (battle.bossId || isLegendary ? 35 : 0)
-    const rewardLabel = result === 'captured' ? '포획 보상' : '승리'
-    updateActive(grown, {
-      ...changes,
-      coins: game.coins + coins,
-      badges: gym ? [...game.badges, gym.badge] : game.badges,
-      bossClears: battle.bossId ? [...game.bossClears, battle.bossId] : game.bossClears,
-      battle: {
-        ...battle,
-        foe,
-        ended: true,
-        result,
-        lastRoll,
-        log: [...log, `${rewardLabel}! +${coins} 코인${gym ? ' · ' + gym.badge : ''}`],
-      },
-    })
+    setGame((previous) => retreatBattle(previous))
   }
 
   function takeTurn(move) {
-    if (!inBattle || isArrival || !active.hp || !canUseMove(active, move)) return
-    const result = attack(move, foeSpecies.types, game.boost)
-    const foe = { ...battle.foe, hp: Math.max(0, battle.foe.hp - result.damage) }
-    const player = { ...active, pp: { ...active.pp, [move.id]: remainingPp(active, move) - 1 } }
-    const log = [describe(species.name, move, result)]
-    if (!foe.hp) {
-      win(player, foe, log, { changes: { boost: 0 }, lastRoll: result.value })
-      return
-    }
-    const next = counter(foe, player, log)
-    updateActive(next.player, {
-      boost: 0,
-      battle: {
-        ...battle,
-        foe: next.foe,
-        lastRoll: result.value,
-        ended: next.player.hp === 0,
-        result: next.player.hp ? null : 'defeat',
-        log: next.player.hp ? next.log : [...next.log, '패배했습니다. 캠프에서 회복할 수 있습니다.'],
-      },
-    })
+    setRollSequence((previous) => previous + 1)
+    setGame((previous) => playerAttack(previous, dex, move.id))
   }
 
   function capture(boosted) {
-    if (!canCapture || (boosted && !game.bag.capsule)) return
-    const bag = boosted ? { ...game.bag, capsule: game.bag.capsule - 1 } : game.bag
-    if (Math.random() < catchChance(battle.foe, foeSpecies, boosted)) {
-      const captured = { ...battle.foe, pp: fullPp(foeSpecies) }
-      win(active, battle.foe, [`${foeSpecies.name} 포획 성공!`], {
-        result: 'captured',
-        changes: { bag, team: [...game.team, captured], registered: record(game.registered, foeSpecies.id) },
-      })
-      return
-    }
-    if (Math.random() < 0.18) {
-      setGame({
-        ...game,
-        bag,
-        battle: { ...battle, ended: true, result: 'fled', log: ['포획 실패! 야생 몬스터가 도망쳤습니다.'] },
-      })
-      return
-    }
-    const next = counter(battle.foe, active, ['포획 실패!'])
-    updateActive(next.player, {
-      bag,
-      battle: {
-        ...battle,
-        foe: next.foe,
-        ended: !next.player.hp,
-        result: next.player.hp ? null : 'defeat',
-        log: next.player.hp ? next.log : [...next.log, '패배했습니다.'],
-      },
-    })
+    setGame((previous) => captureMonster(previous, dex, boosted))
   }
 
   function applyItem(key) {
-    if (!active || !game.bag[key]) return
-    if (key === 'power' && game.boost) return
-    if (key === 'heal' && active.hp === maxHp(species, active.level)) return
-    if (key === 'pp' && species.moves.every((move) => remainingPp(active, move) === move.maxPp)) return
-    const next = { ...active }
-    if (key === 'heal') next.hp = Math.min(maxHp(species, next.level), next.hp + 20)
-    if (key === 'pp')
-      next.pp = Object.fromEntries(
-        species.moves.map((move) => [move.id, Math.min(move.maxPp, remainingPp(next, move) + 5)]),
-      )
-    updateActive(next, { bag: { ...game.bag, [key]: game.bag[key] - 1 }, boost: key === 'power' ? 3 : game.boost })
-    setNotice(`${items[key].name} 사용 완료.`)
+    setGame((previous) => applyBattleItem(previous, dex, key))
+    setNotice(`${items[key].name} 사용${inBattle ? ' · 턴을 소비하고 상대가 반격합니다.' : ''}`)
+  }
+
+  function selectMonster(uid) {
+    setGame((previous) => switchMonster(previous, dex, uid))
+    setTab('field')
   }
 
   function buy(key) {
@@ -520,12 +399,9 @@ function App() {
       <section className="panel starter">
         <div className="section-title">
           <div>
-            <h2>첫 동료를 선택하세요</h2>
-            <p>
-              {legacyGame
-                ? '이전 모험의 저장은 보존했습니다. D&D판 모험에서 첫 동료를 고르세요.'
-                : '함께 모험을 떠날 몬스터를 골라 주세요.'}
-            </p>
+            <h1>첫 동료를 선택하세요</h1>
+            <p>동료 선택 → 모험 시작 → 야생 탐험</p>
+            {legacyGame && <p>이전 모험의 저장은 보존했습니다.</p>}
           </div>
           <span className="muted">Lv. 01</span>
         </div>
@@ -563,65 +439,7 @@ function App() {
       </section>
     )
   else if (tab === 'team')
-    content = (
-      <section className="panel content-panel">
-        <div className="section-title">
-          <div>
-            <h2>팀 관리</h2>
-            <p>동료의 성장과 기술을 확인하세요.</p>
-          </div>
-          <span className="muted">{game.team.length}마리</span>
-        </div>
-        <div className="team-list">
-          {game.team.map((monster) => {
-            const data = dex[monster.species]
-            return (
-              <article key={monster.uid} className="team-card">
-                <MonsterImage species={data} className="team-art" />
-                <div>
-                  <h3>
-                    {data.name} <small>Lv. {monster.level}</small>
-                  </h3>
-                  <div className="type-list">
-                    {data.rarity !== 'common' && <Rarity rarity={data.rarity} />}
-                    {data.types.map((type) => (
-                      <Type key={type} type={type} />
-                    ))}
-                  </div>
-                  <Health monster={monster} species={data} />
-                  <p>
-                    경험치 {monster.xp} / {neededXp(monster.level)}
-                  </p>
-                </div>
-                <ul>
-                  {data.moves.map((move) => (
-                    <li key={move.id}>
-                      {move.name}{' '}
-                      <span>
-                        {monster.level < move.unlockLevel
-                          ? `Lv. ${move.unlockLevel} 해금`
-                          : `PP ${remainingPp(monster, move)} / ${move.maxPp}`}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-                <div className="team-actions">
-                  <button
-                    disabled={inBattle || monster.uid === game.active || !monster.hp}
-                    onClick={() => {
-                      setGame({ ...game, active: monster.uid, battle: null })
-                      setNotice(`${data.name} 전투 동료로 선택.`)
-                    }}
-                  >
-                    {monster.uid === game.active ? '전투 동료' : '전투 동료로 선택'}
-                  </button>
-                </div>
-              </article>
-            )
-          })}
-        </div>
-      </section>
-    )
+    content = <MonsterManagement game={game} dex={dex} setGame={setGame} onSelect={selectMonster} />
   else if (tab === 'gyms')
     content = (
       <section className="panel content-panel">
@@ -735,10 +553,7 @@ function App() {
               {key !== 'capsule' && (
                 <button
                   disabled={
-                    !game.bag[key] ||
-                    (key === 'power' && !!game.boost) ||
-                    (key === 'heal' && active.hp === maxHp(species, active.level)) ||
-                    (key === 'pp' && species.moves.every((move) => remainingPp(active, move) === move.maxPp))
+                    !canApplyItem(game, dex, key)
                   }
                   onClick={() => applyItem(key)}
                 >
@@ -796,9 +611,7 @@ function App() {
           <Monster monster={active} species={species} side="ally" />
           {battle && (
             <>
-              <span className="battle-die" aria-label={battle.lastRoll ? '주사위 ' + battle.lastRoll : '대전'}>
-                {battle.lastRoll || '⚄'}
-              </span>
+              <BattleDie value={battle.lastRoll} rollSequence={rollSequence} />
               <Monster monster={battle.foe} species={foeSpecies} side="enemy" />
             </>
           )}
@@ -815,17 +628,10 @@ function App() {
             </div>
           </div>
         )}
-        {battle && (
-          <div className="battle-log" role="status">
-            {battle.log.map((line, index) => (
-              <div key={index}>{line}</div>
-            ))}
-          </div>
-        )}
         {inBattle && (
           <div className="move-grid">
             {species.moves.map((move) => (
-              <button key={move.id} disabled={!canUseMove(active, move)} onClick={() => takeTurn(move)}>
+              <button key={move.id} disabled={needsSwitch || !active.hp || !canUseMove(active, move)} onClick={() => takeTurn(move)}>
                 <strong>{move.name}</strong>
                 <Type type={move.type} />
                 <span>
@@ -859,14 +665,48 @@ function App() {
             {Math.round(catchChance(battle.foe, foeSpecies, true) * 100)}%
           </p>
         )}
-        {inBattle && !species.moves.some((move) => canUseMove(active, move)) && (
-          <p className="muted">상점에서 기력 열매를 사용하거나 전투에서 물러날 수 있습니다.</p>
+        {inBattle && !availableMoves(active, species).length && (
+          <div className="action-row">
+            <button disabled={needsSwitch || !active.hp} onClick={() => takeTurn(basicMove)}>
+              기본 공격 · 일반 · ⚄ 1–4 · PP 소모 없음
+            </button>
+          </div>
         )}
+        {inBattle && <>
+          <p className="muted" role="status">{needsSwitch
+            ? '전투 불능입니다. 생존 동료를 선택하세요. 강제 교체는 턴을 소비하지 않습니다.'
+            : '자발적인 교체와 아이템 사용은 한 턴을 소비하며 상대가 반격합니다.'}</p>
+          <div className="action-row" aria-label="전투 중 몬스터 교체">
+            {partyMembers(game).map((member) => <button key={member.uid}
+              disabled={member.uid === game.active || !member.hp}
+              onClick={() => selectMonster(member.uid)}>
+              {monsterName(member, dex)} · HP {member.hp}{member.uid === game.active ? ' · 출전 중' : member.hp ? ' · 교체' : ' · 전투 불능'}
+            </button>)}
+          </div>
+          <div className="action-row" aria-label="전투 중 아이템">
+            {['heal', 'pp', 'power'].map((key) => <button key={key}
+              disabled={!canApplyItem(game, dex, key)} onClick={() => applyItem(key)}>
+              {items[key].name} ({game.bag[key]})
+            </button>)}
+          </div>
+        </>}
         {!inBattle && (
           <div className="action-row">
             <button onClick={rest}>✦ 캠프에서 회복</button>
           </div>
         )}
+        {battle && (
+          <section className="battle-log" aria-label="전투 기록">
+            <div role="status">
+              {battle.log.slice(-6).map((line, index) => <div key={index}>{line}</div>)}
+            </div>
+            {battle.log.length > 6 && <details><summary>현재 전투 전체 기록</summary>
+              {battle.log.map((line, index) => <div key={index}>{line}</div>)}
+            </details>}
+          </section>
+        )}
+        <RegionEncounters dex={dex} region={region} badges={game.badges.length} weatherType={regionWeather?.data?.type} />
+        <BattleHistory history={game.history} dex={dex} />
       </section>
     )
 
@@ -913,18 +753,6 @@ function App() {
         </div>
       </header>
       <main>
-        <section className="hero">
-          <div className="hero-inner">
-            <span className="region">
-              <span /> {region.name} 지역
-            </span>
-            <h1>
-              다이스 <em>와일드</em>
-            </h1>
-            <p>주사위를 굴리고, 야생의 동료를 만나세요.</p>
-          </div>
-          <span className="hero-coordinates">♧ &nbsp; {region.name} 캠프</span>
-        </section>
         {saveError && <div className="notice" role="alert">
           <p>{saveError} 새로고침하면 저장되지 않은 진행을 잃을 수 있습니다.</p>
           {!loadState.blocked && <button className="weather-retry" onClick={() => setSaveAttempt((n) => n + 1)}>저장 다시 시도</button>}
@@ -932,6 +760,16 @@ function App() {
         <div className="layout">
           {content}
           <aside className="sidebar">
+            {active && !loadState.blocked && (
+              <details className="panel play-guide">
+                <summary>게임 방법</summary>
+                <ol>
+                  <li>탐험 화면에서 <strong>야생 탐험</strong>을 누르세요. 지역은 날씨 패널에서 바꿀 수 있습니다.</li>
+                  <li>기술을 선택하면 주사위를 굴리고 PP를 사용합니다. 전투 기록에서 피해와 타입 상성을 확인하세요.</li>
+                  <li>야생 상대의 HP를 45% 이하로 줄이면 포획할 수 있습니다. 전투가 끝나면 캠프에서 HP와 PP를 회복하세요.</li>
+                </ol>
+              </details>
+            )}
             <section className="panel catalog-status">
               <h2>
                 몬스터 API{' '}
@@ -1007,17 +845,6 @@ function App() {
                 setWeatherAttempt((attempt) => attempt + 1)
               }}
             />
-            <section className="panel tip">
-              <span className="tip-icon">✦</span>
-              <div>
-                <h3>탐험 팁</h3>
-                <p>
-                  {active
-                    ? '야생 몬스터의 HP를 45% 이하로 낮추면 포획할 수 있어요.'
-                    : '기술의 타입이 상대에게 유리하면 주사위 피해가 2배가 돼요.'}
-                </p>
-              </div>
-            </section>
           </aside>
         </div>
         {notice && (

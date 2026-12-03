@@ -56,15 +56,15 @@ const chart = {
   fire: { leaf: 2, ice: 2, water: 0.5, stone: 0.5, fire: 0.5 },
   water: { fire: 2, stone: 2, ground: 2, leaf: 0.5, water: 0.5 },
   stone: { fire: 2, wind: 2, stone: 0.5 },
-  ground: { fire: 2, stone: 2, lightning: 2, wind: 0, leaf: 0.5 },
+  ground: { fire: 2, stone: 2, lightning: 2, wind: 0.5, leaf: 0.5 },
   ice: { leaf: 2, ground: 2, wind: 2, fire: 0.5, water: 0.5, ice: 0.5 },
   lightning: { water: 2, wind: 2, ground: 0, lightning: 0.5, leaf: 0.5 },
   undead: { light: 0.5, dark: 0.5 },
   dark: { light: 2, undead: 0.5, dark: 0.5 },
   light: { undead: 2, dark: 2, light: 0.5 },
   wind: { leaf: 2, poison: 2, stone: 0.5 },
-  poison: { leaf: 2, undead: 0, stone: 0.5, poison: 0.5 },
-  normal: { stone: 0 },
+  poison: { leaf: 2, undead: 0.5, stone: 0.5, poison: 0.5 },
+  normal: { stone: 0.5 },
 }
 const rarityWeights = { common: 88, rare: 9, heroic: 2, legendary: 1 }
 const difficulty = { common: 0, rare: 1, heroic: 2, legendary: 3 }

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { gyms, rarities, types } from './game'
 import { MonsterImage, Rarity, Type } from './MonsterUI'
+import { monsterCount } from './srd'
 
 const kindNames = {
   aberration: '기괴체',
@@ -24,6 +25,7 @@ export default function MonsterDex({ dex, seen, starter, registered, bossClears 
   const [type, setType] = useState('all')
   const search = query.trim().toLowerCase()
   const species = Object.values(dex)
+  const collected = new Set([starter, ...registered, ...bossClears].filter(Boolean)).size
   const matches = species.filter(
     (monster) =>
       (rank === 'all' || monster.rarity === rank) &&
@@ -39,6 +41,7 @@ export default function MonsterDex({ dex, seen, starter, registered, bossClears 
           <p>
             발견 {seen.length}종 · 포획 {registered.length}종 · 보스 격파 {bossClears.length}종
           </p>
+          <p>수집률 {Math.round(collected / monsterCount * 1000) / 10}% · {collected}/{monsterCount}종 (시작 동료·포획·보스 격파, 방생 후에도 유지)</p>
         </div>
         <span className="muted" aria-live="polite">
           {matches.length} / {species.length}종
